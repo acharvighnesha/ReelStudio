@@ -891,13 +891,11 @@ def stitch(pname):
              f"setsar=1,fps=24,format=yuv420p[v{i}];[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]"
              for i in range(n)]
     graph = ";".join(parts) + ";" + "".join(f"[v{i}][a{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=1[v][a]"
-    script = os.path.join(d, "join_graph.txt")
-    with open(script, "w") as f:
-        f.write(graph)
     cmd = ["ffmpeg", "-y"]
     for f in files:
         cmd += ["-i", f]
-    cmd += ["-filter_complex_script", script, "-map", "[v]", "-map", "[a]",
+    # The graph is passed inline: -filter_complex_script was removed from newer ffmpeg versions.
+    cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp]
     try:
         subprocess.run(cmd, check=True, capture_output=True)
