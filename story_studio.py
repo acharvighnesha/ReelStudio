@@ -15,7 +15,7 @@ Optional environment variables:
   STUDIO_VIDEO_TIMEOUT            seconds to wait for one video before giving up (default 1200)
   STUDIO_NO_BROWSER=1             do not open the browser automatically
 """
-import base64, glob, json, mimetypes, os, queue, re, shutil, statistics, subprocess, sys, threading, time, traceback, uuid, webbrowser
+import base64, glob, json, logging, logging.handlers, mimetypes, os, queue, re, shlex, shutil, statistics, subprocess, sys, threading, time, traceback, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, quote
 import requests
@@ -124,14 +124,53 @@ def write_bytes(path, data):
     os.replace(tmp, path)
 
 
+LOGFILE = os.path.join(ROOT, "studio.log")
+FILELOG = logging.getLogger("studio")
+FILELOG.setLevel(logging.DEBUG)
+FILELOG.propagate = False
+try:
+    _h = logging.handlers.RotatingFileHandler(LOGFILE, maxBytes=1 << 20, backupCount=3, encoding="utf-8")
+    _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    FILELOG.addHandler(_h)
+except OSError:
+    pass  # logging to a file is a help, never a reason to stop
+
+
+def dlog(m):
+    """Full detail, written to studio.log only (not shown in the page)."""
+    FILELOG.debug(str(m))
+
+
 def log(m):
     m = str(m)
+    dlog(m)
     if len(m) > 500:
         m = m[:500] + f"… [{len(m)} characters, shortened]"
     with LOCK:
         LOG.append(m)
         del LOG[:-300]
     print(m, flush=True)
+
+
+def build_info():
+    """Which code is actually running. Python reads the file once, so a studio left open keeps the old code."""
+    here = os.path.abspath(__file__)
+    info = {"file": here, "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(here))),
+            "python": sys.version.split()[0], "commit": "unknown", "ffmpeg": "not found", "logfile": LOGFILE}
+    try:
+        info["commit"] = subprocess.run(["git", "-C", os.path.dirname(here), "rev-parse", "--short", "HEAD"], capture_output=True,
+                                        text=True, timeout=5).stdout.strip() or "unknown"
+    except Exception:
+        pass
+    try:
+        info["ffmpeg"] = (shutil.which("ffmpeg") or "not found") + " | " + subprocess.run(
+            ["ffmpeg", "-version"], capture_output=True, text=True, timeout=10).stdout.splitlines()[0]
+    except Exception:
+        pass
+    needle = '"-filter_complex' + '_script"'  # split so this line does not match itself
+    with open(here, encoding="utf-8") as f:
+        info["uses_filter_complex_script"] = needle in f.read()
+    return info
 
 
 def safe(name):
@@ -331,7 +370,7 @@ def sleep_c(secs, key):
 
 def why(e):
     if isinstance(e, subprocess.CalledProcessError):
-        return "ffmpeg: " + (e.stderr or b"").decode(errors="ignore")[-200:]
+        return f"ffmpeg exited with code {e.returncode}: " + (e.stderr or b"").decode(errors="ignore").strip()[-300:] + f" (full details: {LOGFILE})"
     return str(e) or e.__class__.__name__
 
 
@@ -553,6 +592,24 @@ def gen_video(prompt, st, path, key=None, pname=None):
         add_time("video", st.get("video_model", ""), time.time() - paid_at)
 
 
+def run_ffmpeg(cmd, what):
+    """Run ffmpeg, recording the exact command and, on failure, everything it printed."""
+    dlog(f"RUN [{what}] {shlex.join(cmd)}")
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        err = (e.stderr or b"").decode(errors="ignore")
+        dlog(f"FAILED [{what}] exit code {e.returncode} after {time.time() - t0:.1f}s\n--- ffmpeg output ---\n{err}\n--- end ---")
+        log(f"✗ ffmpeg failed while {what} (exit code {e.returncode}). Last lines: {err.strip()[-300:]}")
+        raise
+    except OSError as e:
+        dlog(f"FAILED [{what}] could not start ffmpeg: {e}")
+        raise UserError(f"Could not start ffmpeg while {what}: {e}")
+    dlog(f"OK [{what}] in {time.time() - t0:.1f}s")
+    return r
+
+
 def duration(p):
     return float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                           "-of", "default=nw=1:nk=1", p]).decode().strip())
@@ -560,12 +617,12 @@ def duration(p):
 
 def merge(video, audio, out):
     loop = duration(video) < duration(audio)  # loop short clips; otherwise pad audio with silence
-    subprocess.run(["ffmpeg", "-y", *(["-stream_loop", "-1"] if loop else []), "-i", video, "-i", audio,
+    run_ffmpeg(["ffmpeg", "-y", *(["-stream_loop", "-1"] if loop else []), "-i", video, "-i", audio,
                     "-map", "0:v:0", "-map", "1:a:0", *([] if loop else ["-af", "apad"]), "-shortest",
                     "-vf", "scale=1280:720:force_original_aspect_ratio=decrease:flags=lanczos,"
                            "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1",
                     "-r", "24", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", out],
-                   check=True, capture_output=True)
+               "joining a clip with its narration")
 
 
 def kenburns(img, audio, out):
@@ -573,9 +630,9 @@ def kenburns(img, audio, out):
     fc = ("[0:v]split=2[a][b];[a]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,gblur=sigma=30[bg];"
           "[b]scale=-2:640:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,"
           "zoompan=z='min(zoom+0.0008,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1280x720:fps=24,format=yuv420p[v]")
-    subprocess.run(["ffmpeg", "-y", "-loop", "1", "-framerate", "24", "-i", img, "-i", audio, "-filter_complex", fc,
+    run_ffmpeg(["ffmpeg", "-y", "-loop", "1", "-framerate", "24", "-i", img, "-i", audio, "-filter_complex", fc,
                     "-map", "[v]", "-map", "1:a:0", "-t", f"{duration(audio) + 0.6:.2f}",
-                    "-c:v", "libx264", "-crf", "18", "-c:a", "aac", "-ar", "44100", "-ac", "2", out], check=True, capture_output=True)
+                    "-c:v", "libx264", "-crf", "18", "-c:a", "aac", "-ar", "44100", "-ac", "2", out], "animating a photo")
 
 
 def enhance(pname, name, model, prompt):
@@ -898,7 +955,8 @@ def stitch(pname):
     cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-crf", "18", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp]
     try:
-        subprocess.run(cmd, check=True, capture_output=True)
+        log(f"… Joining {n} clips into the final video")
+        run_ffmpeg(cmd, f"joining {n} clips into the final video")
         os.replace(tmp, out)
     finally:
         if os.path.exists(tmp):
@@ -1015,7 +1073,7 @@ def state(pname):
         jsave(CHARS, lib)
         jsave(ppath(name), p)
     return {"characters": jload(CHARS, {}), "settings": {**DEFAULT_SETTINGS, **jload(SETS, {})}, "project": p,
-            "projects": projects or [name], "models": MODELS, "has_key": bool(KEY), "has_ffmpeg": HAS_FFMPEG}
+            "projects": projects or [name], "models": MODELS, "has_key": bool(KEY), "has_ffmpeg": HAS_FFMPEG, "build": BUILD}
 
 
 def media(pname):
@@ -1327,7 +1385,7 @@ $('#right').innerHTML=`<section><h2>Cost and time</h2><div id="est" class="note"
 <section><h2>Scenes</h2>${P.scenes.map((x,i)=>sceneHtml(x,i)).join('')||'<p class="note">Split your story above, import a file, or add a scene.</p>'}
 <button onclick="addScene()">Add scene</button></section>
 <section><h2>Final video</h2><div id="stb"></div><div id="full"></div></section>
-<section><h2>Progress</h2><div id="log"></div></section>`;[...openP].forEach(id=>{if(!P.scenes.some(x=>x.id==id))openP.delete(id)});media();paint();mark();openP.forEach(refreshPrompt);refreshEstimate()}
+<section><h2>Progress</h2><div id="log"></div><p class="note" style="margin-bottom:0">Build ${e(S.build.commit)} · ffmpeg ${e(S.build.ffmpeg)} · full details are written to ${e(S.build.logfile)}</p></section>`;[...openP].forEach(id=>{if(!P.scenes.some(x=>x.id==id))openP.delete(id)});media();paint();mark();openP.forEach(refreshPrompt);refreshEstimate()}
 function sceneHtml(x,i){const c=S.characters,n=S.project.scenes.length;return `<div class="scene"><div><div class="row"><input value="${e(x.name)}" aria-label="Scene name" oninput="S.project.scenes[${i}].name=this.value" style="flex:1">
 <span id="a-${x.id}" class="row"></span>
 <button class="mini" title="Move up" ${i?'':'disabled'} onclick="moveScene(${i},-1)">▲</button><button class="mini" title="Move down" ${i<n-1?'':'disabled'} onclick="moveScene(${i},1)">▼</button><button class="mini" title="Duplicate this scene" onclick="dupScene(${i})">Copy</button></div>
@@ -1439,8 +1497,16 @@ act(()=>load());
 </script></body></html>"""
 
 
+BUILD = build_info()
+
+
 def main():
     seed()
+    for k, v in BUILD.items():
+        dlog(f"BUILD {k}: {v}")
+    print(f"Build {BUILD['commit']} | {BUILD['file']} (modified {BUILD['modified']})\nffmpeg: {BUILD['ffmpeg']}\nLog file: {LOGFILE}")
+    if BUILD["uses_filter_complex_script"]:
+        print("WARNING: this file still uses -filter_complex_script, which newer ffmpeg rejects. Run: git pull")
     if not KEY:
         print("Warning: RAPIDROUTER_API_KEY is not set. You can browse the studio, but nothing can be generated.")
     if not HAS_FFMPEG:
