@@ -1,0 +1,53 @@
+{
+  "name": "my_story_name",
+  "style": "Cinematic, warm natural light, <setting and region>, traditional Indian painting-inspired illustration, smooth slow camera movement, no text, no subtitles",
+  "story": "",
+  "characters_to_import": {
+    "boys": {
+      "name": "Cowherd boys",
+      "description": "Three village boys aged 8 to 12 with dark brown skin and short black hair, bare-chested, wearing simple faded brown cloth shorts, the oldest boy has a red cloth tied around his head and carries a bamboo stick"
+    },
+    "devotee": {
+      "name": "Wealthy devotee",
+      "description": "A wealthy elderly Indian man, about 60, white turban with a gold border, silver moustache, cream silk shawl over a white dhoti, gold earrings, kind serious face"
+    }
+  },
+  "scenes": [
+    {
+      "id": "s01",
+      "name": "opening_hook",
+      "characters": [],
+      "action": "A quiet misty green clearing in a forest at dawn. Far away under the open sky stands a small dark shape that is never shown clearly. Slow push-in, mysterious mood.",
+      "narration": "<narration in the story's language, about 12 to 25 words>",
+      "takes": 1,
+      "extra": "",
+      "negative": "",
+      "prompt_override": ""
+    },
+    {
+      "id": "s02",
+      "name": "boy_finds_idol",
+      "characters": [
+        "boys"
+      ],
+      "action": "The oldest boy kneels and pushes aside vines to uncover a dark stone figure; the shot is over his shoulder so only the back of the stone is seen. His eyes widen in wonder.",
+      "narration": "<narration in the story's language, about 12 to 25 words>",
+      "takes": 1,
+      "extra": "",
+      "negative": "",
+      "prompt_override": ""
+    },
+    {
+      "id": "s03",
+      "name": "reveal_temple",
+      "characters": [],
+      "image": "reveal1.png",
+      "action": "Reveal photo of the place.",
+      "narration": "<narration in the story's language>",
+      "takes": 1,
+      "extra": "",
+      "negative": "",
+      "prompt_override": ""
+    }
+  ]
+}
